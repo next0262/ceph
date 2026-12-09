@@ -90,6 +90,11 @@ To add each new host to the cluster, perform two steps:
       ceph orch host add host4 10.10.0.104 --labels _admin
       ceph orch host add host4 10.10.0.104 --labels _admin,prometheus,mon,ethelmerman
 
+   When a host is added, cephadm sends a don't-fragment ping from the
+   active manager host to the new host, sized to the manager's NIC MTU,
+   to detect possible MTU mismatches. If the ping fails, the host is
+   still added and a warning is printed.
+
 
 .. _cephadm-removing-hosts:
 
@@ -236,6 +241,8 @@ The following host labels have a special meaning to cephadm.  All start with ``_
   ``/var/lib/ceph/<fsid>/config`` directory.
 
 
+.. _cephadm-maintenance-mode:
+
 Maintenance Mode
 ================
 
@@ -246,7 +253,7 @@ to take a host out of maintenance mode:
 .. prompt:: bash #
 
    ceph orch host maintenance enter <hostname> [--force [--yes-i-really-mean-it]]
-   ceph orch host maintenance exit <hostname> [--force] [--offline]
+   ceph orch host maintenance exit <hostname> [--force [--offline]]
 
 * Adding the ``--force`` flag to the ``enter`` command allows the user to
   bypass warnings (but not alerts).
@@ -255,7 +262,8 @@ to take a host out of maintenance mode:
   the host into maintenance mode. Without ``--force``, the flag is rejected.
 * Adding the ``--force`` and ``--offline`` flags to the ``exit`` command
   causes cephadm to mark hosts that are in maintenance mode and offline as
-  no longer in maintenance mode. Note that if the host comes online, the
+  no longer in maintenance mode. Without ``--force``, the ``--offline`` flag
+  is rejected. Note that if the host comes online, the
   Ceph daemons on the host will remain in the stopped state. The ``--force``
   and ``--offline`` flags of the ``exit`` command are meant to be run on
   hosts that are in maintenance mode and that are permanently offline prior
@@ -268,6 +276,22 @@ to take a host out of maintenance mode:
    module commands (such as ``ceph orch . . .`` commands), and other issues.
    Use this flag only if you're absolutely certain that you know what you're
    doing.
+
+Unless the ``--force`` and ``--yes-i-really-mean-it`` flags are given (see
+the warning above), the ``enter`` command refuses to run in the following
+cases:
+
+* The cluster has only one host. Maintenance mode is not supported on
+  single-host clusters.
+* An upgrade is in progress, including an upgrade that is paused. To work on
+  a host in the middle of an upgrade, stop the upgrade by running
+  ``ceph orch upgrade stop``, put the host into maintenance mode, do the
+  work, take the host out of maintenance mode, and then start the upgrade
+  again with the same image or version. Starting the upgrade again is
+  harmless: cephadm skips the daemons that the stopped upgrade has already
+  upgraded and continues with the rest. Note that ``ceph orch upgrade start``
+  refuses to run while any host is in maintenance mode. See
+  :doc:`/cephadm/upgrade`.
 
 See also :ref:`cephadm-fqdn`.
 
@@ -704,6 +728,8 @@ when executing ``ceph * metadata``. This in turn means cephadm also
 requires the bare host name when adding a host to the cluster:
 ``ceph orch host add <bare-name>``.
 
+.. _cephadm-sudo-hardening:
+
 Sudo Hardening
 ==============
 
@@ -724,7 +750,7 @@ To enable sudo hardening for the entire cluster, use the following command:
 This command performs a comprehensive sudo hardening setup:
 
 1. **Host Preparation**: Prepares all cluster hosts for sudo hardening by:
-   - Installing/upgrading cephadm RPM with the invoker script
+   - Installing/upgrading the cephadm package (RPM or DEB) with the invoker script
    - Configuring restricted sudo access for non-root users
    - Setting up SSH key authorization
 

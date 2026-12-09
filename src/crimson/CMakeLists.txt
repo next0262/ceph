@@ -112,7 +112,7 @@ add_library(crimson-common STATIC
   ${PROJECT_SOURCE_DIR}/src/crush/CrushTester.cc
   ${PROJECT_SOURCE_DIR}/src/global/global_context.cc
   ${PROJECT_SOURCE_DIR}/src/global/pidfile.cc
-  ${PROJECT_SOURCE_DIR}/src/include/filepath.cc
+  ${PROJECT_SOURCE_DIR}/src/common/filepath.cc
   ${PROJECT_SOURCE_DIR}/src/include/object.cc
   ${PROJECT_SOURCE_DIR}/src/include/client_t.cc
   ${PROJECT_SOURCE_DIR}/src/include/types.cc
@@ -143,7 +143,7 @@ add_library(crimson-common STATIC
   ${PROJECT_SOURCE_DIR}/src/osd/PGPeeringEvent.cc
   ${PROJECT_SOURCE_DIR}/src/common/scrub_types.cc
   ${PROJECT_SOURCE_DIR}/src/common/mclock_common.cc
-  ${PROJECT_SOURCE_DIR}/src/xxHash/xxhash.c
+  $<TARGET_OBJECTS:xxhash_objs>
   $<$<BOOL:${WITH_SYSTEMD}>:${PROJECT_SOURCE_DIR}/src/common/Journald.cc>
   ${crimson_common_srcs}
   $<TARGET_OBJECTS:common_mountcephfs_objs>
@@ -162,6 +162,7 @@ set_property(SOURCE ${PROJECT_SOURCE_DIR}/src/common/version.cc
 target_link_libraries(crimson-common
   PUBLIC
     $<$<BOOL:${WITH_JAEGER}>:jaeger_base>
+    ceph-json-headers
     crimson::cflags
   PRIVATE
     crc32 arch

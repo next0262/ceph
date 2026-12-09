@@ -1323,6 +1323,7 @@ struct req_state : DoutPrefixProvider {
   std::shared_ptr<RateLimiter> ratelimit_data;
   RGWRateLimitInfo user_ratelimit;
   RGWRateLimitInfo bucket_ratelimit;
+  RGWRateLimitInfo account_ratelimit;
   int64_t ratelimit_retry_after{0};
   std::string ratelimit_bucket_marker;
   std::string ratelimit_user_name;
@@ -1337,6 +1338,7 @@ struct req_state : DoutPrefixProvider {
   rgw_err err;
   bool expect_cont{false};
   uint64_t obj_size{0};
+  uint64_t rdma_bytes_transferred{0};
   bool enable_ops_log;
   bool enable_usage_log;
   rgw_s3select_usage_data s3select_usage;
@@ -1953,6 +1955,13 @@ extern void url_encode(const std::string& src, std::string& dst,
                        bool encode_slash = true);
 extern std::string url_encode(const std::string& src, bool encode_slash = true);
 extern std::string url_remove_prefix(const std::string& url); // Removes http, https and www from url
+extern void path_encode(const std::string& src, std::string& dst);
+extern std::string path_encode(const std::string& src);
+static inline std::string path_decode(const std::string_view& src_str,
+                              bool in_query = false)
+{
+  return url_decode(src_str, in_query);
+}
 /* destination should be CEPH_CRYPTO_HMACSHA1_DIGESTSIZE bytes long */
 extern void calc_hmac_sha1(const char *key, int key_len,
                           const char *msg, int msg_len, char *dest);

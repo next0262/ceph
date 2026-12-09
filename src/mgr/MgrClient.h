@@ -16,6 +16,8 @@
 #ifndef MGR_CLIENT_H_
 #define MGR_CLIENT_H_
 
+#include <boost/variant/static_visitor.hpp>
+
 #include "msg/Connection.h"
 #include "msg/Dispatcher.h"
 #include "mon/MgrMap.h"
@@ -42,6 +44,9 @@ class MgrSessionState
 
   // Our connection to the mgr
   ConnectionRef con;
+
+  // When we last sent the mgr a keepalive on this connection
+  ceph::mono_clock::time_point last_keepalive;
 };
 
 class MgrCommand : public CommandOp

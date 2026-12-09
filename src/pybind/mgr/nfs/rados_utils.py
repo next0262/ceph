@@ -76,11 +76,17 @@ class NFSRados:
             export_urls = ioctx.read(config_obj, size)
             url = '%url "{}"\n\n'.format(self._make_rados_url(obj))
             export_urls = export_urls.replace(url.encode('utf-8'), b'')
-            ioctx.remove_object(obj)
             ioctx.write_full(config_obj, export_urls)
+            ioctx.remove_object(obj)
             if should_notify:
                 _check_rados_notify(ioctx, config_obj)
             log.debug("Object deleted: %s", url)
+
+    def notify_conf(self, config_obj: str) -> None:
+        with self.rados.open_ioctx(self.pool) as ioctx:
+            ioctx.set_namespace(self.namespace)
+            _check_rados_notify(ioctx, config_obj)
+            log.debug("Notified ganesha for %s", config_obj)
 
     def remove_all_obj(self) -> None:
         with self.rados.open_ioctx(self.pool) as ioctx:

@@ -1,11 +1,13 @@
 from typing import (
     Any,
+    Callable,
     Collection,
     Dict,
     Iterator,
     List,
     Optional,
     Set,
+    Tuple,
     Type,
     cast,
 )
@@ -17,13 +19,14 @@ import operator
 
 from ceph.fs.earmarking import EarmarkTopScope
 
-from . import config_store, resources, rgw, utils
+from . import config_store, external, resources, rgw, utils
 from .enums import (
     AuthMode,
     CaseInsensitiveCheckPolicy,
     ConfigNS,
     Intent,
     JoinSourceType,
+    PersistentHandlesDurability,
     SMBClustering,
     SourceReferenceType,
     State,
@@ -133,6 +136,22 @@ class Staging:
             self.destination_store, ug_id
         ).get_users_and_groups()
 
+    def get_tls_credential(
+        self, tls_credential_id: str
+    ) -> resources.TLSCredential:
+        ekey = (str(TLSCredentialEntry.namespace), tls_credential_id)
+        # A credential removed in this batch is gone once the batch is
+        # saved, even though the destination store still holds it.
+        if ekey in self.deleted:
+            raise KeyError(ekey)
+        if ekey in self.incoming:
+            res = self.incoming[ekey]
+            assert isinstance(res, resources.TLSCredential)
+            return res
+        return TLSCredentialEntry.from_store(
+            self.destination_store, tls_credential_id
+        ).get_tls_credential()
+
     def get_rgw_credential(
         self, rgw_credential_id: str
     ) -> resources.RGWCredential:
@@ -144,6 +163,156 @@ class Staging:
         return RGWCredentialEntry.from_store(
             self.destination_store, rgw_credential_id
         ).get_rgw_credential()
+
+    def check_availability_transitions(
+        self, public_store: ConfigStore
+    ) -> List[ErrorResult]:
+        """Validate transitions against the full batch after resource checks.
+        Return an error for every resource that is rejected.
+        """
+        affected: Dict[str, List[SMBResource]] = {}
+        for resource in self.incoming.values():
+            if isinstance(resource, (resources.Cluster, resources.Share)):
+                affected.setdefault(resource.cluster_id, []).append(resource)
+        errors: List[ErrorResult] = []
+        for cluster_id, batch in affected.items():
+            errors.extend(
+                self._check_cluster_availability(
+                    cluster_id, batch, public_store
+                )
+            )
+        return errors
+
+    def _check_cluster_availability(
+        self,
+        cluster_id: str,
+        batch: List[SMBResource],
+        public_store: ConfigStore,
+    ) -> List[ErrorResult]:
+        previous = self._previous_orchestrated_cluster(
+            cluster_id, public_store
+        )
+        if previous is None:
+            return []
+        cluster = self.get_cluster(cluster_id)
+        # Database backup behavior is fixed when smbd opens its databases.
+        durability = (
+            cluster.persistent_handles_durability
+            or PersistentHandlesDurability.FULL_OUTAGE
+        )
+        prev_durability = (
+            previous.persistent_handles_durability
+            or PersistentHandlesDurability.FULL_OUTAGE
+        )
+        if durability != prev_durability:
+            return [
+                ErrorResult(
+                    cluster,
+                    'persistent_handles_durability value may not be changed '
+                    'after orchestration has started or when its history is unknown',
+                    status={
+                        'existing_values': [
+                            {'persistent_handles_durability': prev_durability}
+                        ]
+                    },
+                )
+            ]
+        before, after = self._persistent_handles_transition(previous, cluster)
+        if before or not after:
+            return []
+        # Only the batch can introduce the requirement.
+        enablers = [
+            resource
+            for resource in batch
+            if (
+                isinstance(resource, resources.Cluster)
+                and resource.default_persistent_handles
+            )
+            or (
+                isinstance(resource, resources.Share)
+                and resource.persistent_handles_override
+            )
+        ]
+        return [
+            ErrorResult(
+                resource,
+                'persistent handles cannot be enabled after orchestration '
+                'has started or when its history is unknown',
+                status={
+                    'cluster_id': cluster_id,
+                    'hint': {
+                        'note': 'To enable persistent handles, remove and '
+                        'recreate the SMB cluster with them enabled before '
+                        'first orchestration. This interrupts SMB service.',
+                    },
+                },
+            )
+            for resource in enablers or batch[:1]
+        ]
+
+    def _previous_orchestrated_cluster(
+        self, cluster_id: str, public_store: ConfigStore
+    ) -> Optional[resources.Cluster]:
+        """Return the stored cluster if startup-sensitive checks apply."""
+        ckey = (str(ClusterEntry.namespace), cluster_id)
+        if ckey in self.deleted or ckey not in self._store_keys():
+            return None
+        if not external.cluster_orchestration_submitted(
+            public_store, cluster_id
+        ):
+            return None
+        return ClusterEntry.from_store(
+            self.destination_store, cluster_id
+        ).get_cluster()
+
+    def _persistent_handles_transition(
+        self, previous: resources.Cluster, cluster: resources.Cluster
+    ) -> Tuple[bool, bool]:
+        """Return global support requirements before and after the full batch."""
+        shares = ShareEntry.get_cluster_shares(
+            self.destination_store, cluster.cluster_id
+        )
+        before = resources.requires_persistent_handles(
+            previous, shares.values()
+        )
+        for key in self.deleted:
+            shares.pop(key, None)
+        for key, resource in self.incoming.items():
+            if (
+                isinstance(resource, resources.Share)
+                and resource.cluster_id == cluster.cluster_id
+            ):
+                shares[key] = resource
+        after = resources.requires_persistent_handles(
+            cluster, shares.values()
+        )
+        return before, after
+
+    def warn_availability_transitions(
+        self, public_store: ConfigStore, results: ResultGroup
+    ) -> None:
+        """Warn once per cluster when disabling support becomes irreversible."""
+        affected: Dict[str, ResourceResult] = {}
+        for result in results.resources():
+            if isinstance(
+                result.src,
+                (resources.Cluster, resources.Share, resources.RemovedShare),
+            ):
+                affected.setdefault(result.src.cluster_id, result)
+        for cluster_id, recorder in affected.items():
+            previous = self._previous_orchestrated_cluster(
+                cluster_id, public_store
+            )
+            if previous is None:
+                continue
+            before, after = self._persistent_handles_transition(
+                previous, self.get_cluster(cluster_id)
+            )
+            if before and not after:
+                recorder.record_warning(
+                    f'Persistent handles disabled for cluster "{cluster_id}"; '
+                    'cannot be re-enabled.'
+                )
 
     def save(self) -> ResultGroup:
         results = ResultGroup()
@@ -160,7 +329,11 @@ class Staging:
             state = State.REMOVED if removed else State.NOT_PRESENT
         else:
             state = entry.create_or_update(resource)
-        log.debug('saved resource: %r; state: %s', resource, state)
+        log.debug(
+            'saved resource: %r; state: %s',
+            resource.convert(resources.HIDE_SECRETS),
+            state,
+        )
         result = ResourceResult.processed(resource, state)
         return result
 
@@ -408,6 +581,29 @@ def _check_cluster_resource(
                     'other_cluster_id': ug.linked_to_cluster,
                 },
             )
+    # The TLS credentials are only read when the cluster's configuration is
+    # synced, after the resources are saved. Catch a bad reference here, so
+    # that it is reported as an error result instead of a traceback.
+    for tls_ref in sorted(tls_refs(cluster)):
+        try:
+            tls_cred = staging.get_tls_credential(tls_ref)
+        except KeyError as err:
+            raise ErrorResult(
+                cluster,
+                msg=f"TLS credential '{tls_ref}' not found",
+                status={'unknown_id': tls_ref},
+            ) from err
+        if (
+            tls_cred.linked_to_cluster
+            and tls_cred.linked_to_cluster != cluster.cluster_id
+        ):
+            raise ErrorResult(
+                cluster,
+                msg=f"TLS credential '{tls_ref}' linked to different cluster",
+                status={
+                    'other_cluster_id': tls_cred.linked_to_cluster,
+                },
+            )
     _check_cluster_keybridge(cluster)
 
 
@@ -456,6 +652,24 @@ def _check_cluster_modifications(
             'value': opt_terms[prev_clustering],
         }
         raise ErrorResult(cluster, msg, status={'hint': hint})
+    acl_support = prev_acl_support = None
+    if cluster.share_defaults and cluster.share_defaults.acl_support:
+        acl_support = cluster.share_defaults.acl_support
+    if prev.share_defaults and prev.share_defaults.acl_support:
+        prev_acl_support = prev.share_defaults.acl_support
+    if acl_support != prev_acl_support:
+        # Toggling acl support can really mess up perms on your system. Block
+        # changing this setting. If you know what you are doing you can point
+        # two shares at the same place instead.
+        existing_values = [{'acl_support': prev_acl_support}]
+        raise ErrorResult(
+            cluster,
+            (
+                'the cluster\'s share_defaults'
+                ' acl_support value may not be changed'
+            ),
+            status={'existing_values': existing_values},
+        )
 
 
 def _check_cluster_keybridge(cluster: resources.Cluster) -> None:
@@ -497,6 +711,8 @@ def _check_share_resource(
             status={"cluster_id": share.cluster_id},
         )
 
+    if not staging.is_new(share):
+        _check_share_modifications(share, staging)
     # Handle RGW shares
     if share.rgw is not None:
         _check_share_rgw(share, staging)
@@ -508,11 +724,47 @@ def _check_share_resource(
     raise ValueError(f"invalid share: missing rgw and cephfs config: {share}")
 
 
+def warn_availability(
+    resource: SMBResource,
+    staging: Staging,
+    recorder: WarningRecorder,
+) -> None:
+    """Warn about enabled handles once the whole batch passes checks."""
+    if isinstance(resource, resources.Cluster):
+        if not resource.default_persistent_handles:
+            return
+        message = (
+            'Persistent handles are enabled by default for CephFS shares in '
+            f'cluster "{resource.cluster_id}"; shares can opt out with '
+            'availability.persistent_handles: false.'
+        )
+    elif isinstance(resource, resources.Share):
+        cluster = staging.get_cluster(resource.cluster_id)
+        if not resource.persistent_handles_enabled(cluster):
+            return
+        name = f'{resource.cluster_id}.{resource.share_id}'
+        if resource.persistent_handles_override:
+            message = (
+                f'Persistent handles are enabled for CephFS share "{name}".'
+            )
+        else:
+            message = (
+                f'CephFS share "{name}" inherits persistent handles from '
+                f'cluster "{cluster.cluster_id}".'
+            )
+    else:
+        return  # not a cluster or share
+    recorder.record_warning(
+        f'{message} Persistent-handle state management can significantly '
+        'impact performance.'
+    )
+
+
 def _check_share_rgw(share: resources.Share, staging: Staging) -> None:
     assert share.rgw  # appease mypy
     # Check if cluster uses external Ceph cluster
     cluster = staging.get_cluster(share.cluster_id)
-    is_external_cluster = (
+    is_external_cluster = bool(
         cluster.external_ceph_cluster is not None
         and cluster.external_ceph_cluster.ref
     )
@@ -589,16 +841,40 @@ def _check_share_rgw(share: resources.Share, staging: Staging) -> None:
                     'other_cluster_id': cred.linked_to_cluster,
                 },
             )
+
+        # Always validate credentials against RGW when a share is staged,
+        # even if the credential resource itself is not being updated in this
+        # transaction. This ensures a stale or invalid pre-existing credential
+        # cannot be used to create a new share.
+        if not is_external_cluster:
+            try:
+                rgw.validate_rgw_credentials(
+                    staging._tool_execer,
+                    cred.user_id,
+                    cred.access_key_id,
+                    cred.secret_access_key,
+                )
+            except ValueError as e:
+                raise ErrorResult(
+                    share,
+                    msg=f"RGW credentials in '{share.rgw.credential_ref}' are not usable: {e}",
+                    status={
+                        "credential_ref": share.rgw.credential_ref,
+                    },
+                )
+
     # Validate bucket exists (skip for external clusters)
     if not is_external_cluster:
-        if not rgw.validate_rgw_bucket(
-            staging._tool_execer,
-            share.rgw.bucket,
-            valid_user_id,
-        ):
+        try:
+            rgw.validate_rgw_bucket(
+                staging._tool_execer,
+                share.rgw.bucket,
+                valid_user_id,
+            )
+        except ValueError as e:
             raise ErrorResult(
                 share,
-                msg=f"RGW bucket '{share.rgw.bucket}' does not exist or is not accessible",
+                msg=f"RGW bucket '{share.rgw.bucket}' is not usable: {e}",
             )
     # For external clusters, skip bucket validation
     # User must ensure bucket exists on external cluster
@@ -798,49 +1074,95 @@ def _check_case_sensitivity_settings(
     )
 
 
+def _check_share_modifications(
+    share: resources.Share, staging: Staging
+) -> None:
+    """share has some fields we do not permit changing after it has
+    been created.
+    """
+    prev = ShareEntry.from_store(
+        staging.destination_store, share.cluster_id, share.share_id
+    ).get_share()
+    acl_support = prev_acl_support = None
+    if share.acl_support:
+        acl_support = share.acl_support
+    if prev.acl_support:
+        prev_acl_support = prev.acl_support
+    if acl_support != prev_acl_support:
+        # Toggling acl support can really mess up perms on your system. Block
+        # changing this setting. If you know what you are doing you can point
+        # two shares at the same place instead.
+        existing_values = [{'acl_support': prev_acl_support}]
+        raise ErrorResult(
+            share,
+            'the share\'s acl_support value may not be changed',
+            status={'existing_values': existing_values},
+        )
+
+
+def _check_linked_cluster_exists(
+    resource: SMBResource,
+    staging: Staging,
+    linked_to_cluster: Optional[str],
+) -> None:
+    """Raise an ErrorResult if a resource is linked to a cluster id that
+    does not exist (in the staged view of the store).
+    """
+    if not linked_to_cluster:
+        return
+    if linked_to_cluster not in ClusterEntry.ids(staging):
+        raise ErrorResult(
+            resource,
+            msg='linked_to_cluster id not valid',
+            status={
+                'unknown_id': linked_to_cluster,
+            },
+        )
+
+
+def _check_not_in_use_by_clusters(
+    resource: SMBResource,
+    staging: Staging,
+    resource_id: str,
+    ref_fn: Callable[[resources.Cluster], Collection[str]],
+    msg: str,
+) -> None:
+    """Raise an ErrorResult if any (staged) cluster references resource_id
+    via the references returned by ref_fn.
+    """
+    clusters = [
+        cluster_id
+        for cluster_id in ClusterEntry.ids(staging)
+        if resource_id in ref_fn(staging.get_cluster(cluster_id))
+    ]
+    log.debug('clusters referencing %r: %r', resource_id, clusters)
+    if clusters:
+        raise ErrorResult(
+            resource,
+            msg=msg,
+            status={
+                'clusters': clusters,
+            },
+        )
+
+
 @cross_check_resource.register
 def _check_join_auth_resource(
     join_auth: resources.JoinAuth, staging: Staging, **_: Any
 ) -> None:
     """Check that the JoinAuth resource can be updated."""
     if join_auth.intent == Intent.PRESENT:
-        return _check_join_auths_present(join_auth, staging)
-    return _check_join_auths_removed(join_auth, staging)
-
-
-def _check_join_auths_removed(
-    join_auth: resources.JoinAuth, staging: Staging
-) -> None:
-    cids = set(ClusterEntry.ids(staging))
-    refs_in_use: Dict[str, List[str]] = {}
-    for cluster_id in cids:
-        cluster = staging.get_cluster(cluster_id)
-        for ref in auth_refs(cluster):
-            refs_in_use.setdefault(ref, []).append(cluster_id)
-    log.debug('refs_in_use: %r', refs_in_use)
-    if join_auth.auth_id in refs_in_use:
-        raise ErrorResult(
-            join_auth,
-            msg='join auth resource in use by clusters',
-            status={
-                'clusters': refs_in_use[join_auth.auth_id],
-            },
+        _check_linked_cluster_exists(
+            join_auth, staging, join_auth.linked_to_cluster
         )
-
-
-def _check_join_auths_present(
-    join_auth: resources.JoinAuth, staging: Staging
-) -> None:
-    if join_auth.linked_to_cluster:
-        cids = set(ClusterEntry.ids(staging))
-        if join_auth.linked_to_cluster not in cids:
-            raise ErrorResult(
-                join_auth,
-                msg='linked_to_cluster id not valid',
-                status={
-                    'unknown_id': join_auth.linked_to_cluster,
-                },
-            )
+        return
+    _check_not_in_use_by_clusters(
+        join_auth,
+        staging,
+        join_auth.auth_id,
+        auth_refs,
+        'join auth resource in use by clusters',
+    )
 
 
 @cross_check_resource.register
@@ -849,43 +1171,17 @@ def _check_users_and_groups_resource(
 ) -> None:
     """Check that the UsersAndGroups resource can be updated."""
     if users_and_groups.intent == Intent.PRESENT:
-        return _check_users_and_groups_present(users_and_groups, staging)
-    return _check_users_and_groups_removed(users_and_groups, staging)
-
-
-def _check_users_and_groups_removed(
-    users_and_groups: resources.UsersAndGroups, staging: Staging
-) -> None:
-    refs_in_use: Dict[str, List[str]] = {}
-    cids = set(ClusterEntry.ids(staging))
-    for cluster_id in cids:
-        cluster = staging.get_cluster(cluster_id)
-        for ref in ug_refs(cluster):
-            refs_in_use.setdefault(ref, []).append(cluster_id)
-    log.debug('refs_in_use: %r', refs_in_use)
-    if users_and_groups.users_groups_id in refs_in_use:
-        raise ErrorResult(
-            users_and_groups,
-            msg='users and groups resource in use by clusters',
-            status={
-                'clusters': refs_in_use[users_and_groups.users_groups_id],
-            },
+        _check_linked_cluster_exists(
+            users_and_groups, staging, users_and_groups.linked_to_cluster
         )
-
-
-def _check_users_and_groups_present(
-    users_and_groups: resources.UsersAndGroups, staging: Staging
-) -> None:
-    if users_and_groups.linked_to_cluster:
-        cids = set(ClusterEntry.ids(staging))
-        if users_and_groups.linked_to_cluster not in cids:
-            raise ErrorResult(
-                users_and_groups,
-                msg='linked_to_cluster id not valid',
-                status={
-                    'unknown_id': users_and_groups.linked_to_cluster,
-                },
-            )
+        return
+    _check_not_in_use_by_clusters(
+        users_and_groups,
+        staging,
+        users_and_groups.users_groups_id,
+        ug_refs,
+        'users and groups resource in use by clusters',
+    )
 
 
 @cross_check_resource.register
@@ -894,44 +1190,17 @@ def _check_tls_credential_resource(
 ) -> None:
     """Check that the tls credential resource can be updated."""
     if resource.intent == Intent.PRESENT:
-        return _check_tls_credential_present(resource, staging)
-    return _check_tls_credential_removed(resource, staging)
-
-
-def _check_tls_credential_removed(
-    tls_cred: resources.TLSCredential, staging: Staging
-) -> None:
-    cids = set(ClusterEntry.ids(staging))
-    refs_in_use: Dict[str, List[str]] = {}
-    for cluster_id in cids:
-        cluster = staging.get_cluster(cluster_id)
-        for ref in tls_refs(cluster):
-            refs_in_use.setdefault(ref, []).append(cluster_id)
-    log.debug('refs_in_use: %r', refs_in_use)
-    if tls_cred.tls_credential_id in refs_in_use:
-        raise ErrorResult(
-            tls_cred,
-            msg='tls credential resource in use by clusters',
-            status={
-                'clusters': refs_in_use[tls_cred.tls_credential_id],
-            },
+        _check_linked_cluster_exists(
+            resource, staging, resource.linked_to_cluster
         )
-
-
-def _check_tls_credential_present(
-    tls_cred: resources.TLSCredential, staging: Staging
-) -> None:
-    # TODO: dedupe this logic across join auth and usersgroups
-    if tls_cred.linked_to_cluster:
-        cids = set(ClusterEntry.ids(staging))
-        if tls_cred.linked_to_cluster not in cids:
-            raise ErrorResult(
-                tls_cred,
-                msg='linked_to_cluster id not valid',
-                status={
-                    'unknown_id': tls_cred.linked_to_cluster,
-                },
-            )
+        return
+    _check_not_in_use_by_clusters(
+        resource,
+        staging,
+        resource.tls_credential_id,
+        tls_refs,
+        'tls credential resource in use by clusters',
+    )
 
 
 @cross_check_resource.register
@@ -972,18 +1241,120 @@ def _check_rgw_credential_removed(
         )
 
 
+def _is_external_cluster(cluster_id: str, staging: Staging) -> bool:
+    """Return True if the cluster uses an external Ceph cluster."""
+    cluster = staging.get_cluster(cluster_id)
+    return bool(
+        cluster.external_ceph_cluster is not None
+        and cluster.external_ceph_cluster.ref
+    )
+
+
+def _local_shares_using_rgw_credential(
+    rgw_cred: resources.RGWCredential, staging: Staging
+) -> List[resources.Share]:
+    """Return the shares on local (non-external) clusters that reference
+    the given RGW credential, preferring staged versions of the shares.
+    """
+    found: List[resources.Share] = []
+    for cid, sid in ShareEntry.ids(staging):
+        ekey = (str(ShareEntry.namespace), f'{cid}.{sid}')
+        incoming = staging.incoming.get(ekey)
+        if incoming is not None:
+            if (
+                not isinstance(incoming, resources.Share)
+                or incoming.intent != Intent.PRESENT
+            ):
+                continue
+            share = incoming
+        else:
+            try:
+                share = ShareEntry.from_store(
+                    staging.destination_store, cid, sid
+                ).get_share()
+            except KeyError:
+                continue
+        if (
+            share.rgw
+            and share.rgw.credential_ref == rgw_cred.rgw_credential_id
+            and not _is_external_cluster(share.cluster_id, staging)
+        ):
+            found.append(share)
+    return found
+
+
+def _rgw_credential_user_changed(
+    rgw_cred: resources.RGWCredential, staging: Staging
+) -> bool:
+    """Return True if a stored credential with this id names a different user.
+
+    A new credential, or one whose keys are being rotated for the same user,
+    returns False.
+    """
+    try:
+        stored = RGWCredentialEntry.from_store(
+            staging.destination_store, rgw_cred.rgw_credential_id
+        ).get_rgw_credential()
+    except KeyError:
+        return False
+    return stored.user_id != rgw_cred.user_id
+
+
 def _check_rgw_credential_present(
     rgw_cred: resources.RGWCredential, staging: Staging
 ) -> None:
     if rgw_cred.linked_to_cluster:
-        cids = set(ClusterEntry.ids(staging))
-        if rgw_cred.linked_to_cluster not in cids:
+        _check_linked_cluster_exists(
+            rgw_cred, staging, rgw_cred.linked_to_cluster
+        )
+        # Credentials linked to an external cluster must not be validated
+        # against the local RGW, as radosgw-admin has no visibility into the
+        # remote cluster.
+        if _is_external_cluster(rgw_cred.linked_to_cluster, staging):
+            return
+
+    # Without linked_to_cluster, only validate if a share on a local
+    # (non-external) cluster references this credential.
+    shares: Optional[List[resources.Share]] = None
+    if not rgw_cred.linked_to_cluster:
+        shares = _local_shares_using_rgw_credential(rgw_cred, staging)
+        if not shares:
+            return
+
+    try:
+        rgw.validate_rgw_credentials(
+            staging._tool_execer,
+            rgw_cred.user_id,
+            rgw_cred.access_key_id,
+            rgw_cred.secret_access_key,
+        )
+    except ValueError as e:
+        raise ErrorResult(
+            rgw_cred,
+            msg=f"RGW credentials in '{rgw_cred.rgw_credential_id}' are not usable: {e}",
+        )
+
+    # If the credential now names a different user than the one stored, check
+    # that the new user owns the bucket of each share using it. Rotating keys
+    # for the same user must not depend on the current state of the buckets.
+    if not _rgw_credential_user_changed(rgw_cred, staging):
+        return
+    if shares is None:
+        shares = _local_shares_using_rgw_credential(rgw_cred, staging)
+    for share in shares:
+        assert share.rgw  # appease mypy
+        try:
+            rgw.validate_rgw_bucket(
+                staging._tool_execer, share.rgw.bucket, rgw_cred.user_id
+            )
+        except ValueError as e:
             raise ErrorResult(
                 rgw_cred,
-                msg='linked_to_cluster id not valid',
-                status={
-                    'unknown_id': rgw_cred.linked_to_cluster,
-                },
+                msg=(
+                    f"RGW credential '{rgw_cred.rgw_credential_id}' cannot be "
+                    f"used by share '{share.cluster_id}.{share.share_id}': "
+                    f"bucket '{share.rgw.bucket}' is not usable: {e}"
+                ),
             )
 
 
@@ -994,22 +1365,13 @@ def _check_external_ceph_cluster_resource(
     """Check that the external ceph cluster resource is valid."""
     if ext_cluster.intent == Intent.PRESENT:
         return
-    cids = set(ClusterEntry.ids(staging))
-    refs_in_use: Dict[str, List[str]] = {}
-    for cluster_id in cids:
-        cluster = staging.get_cluster(cluster_id)
-        for ref in ext_cluster_refs(cluster):
-            refs_in_use.setdefault(ref, []).append(cluster_id)
-    log.debug('ext cluster refs in use: %r', refs_in_use)
-    my_id = ext_cluster.external_ceph_cluster_id
-    if my_id in refs_in_use:
-        raise ErrorResult(
-            ext_cluster,
-            msg='external ceph cluster resource in use by clusters',
-            status={
-                'clusters': refs_in_use[my_id],
-            },
-        )
+    _check_not_in_use_by_clusters(
+        ext_cluster,
+        staging,
+        ext_cluster.external_ceph_cluster_id,
+        ext_cluster_refs,
+        'external ceph cluster resource in use by clusters',
+    )
 
 
 def _tls_ref(src: Optional[resources.TLSSource]) -> str:

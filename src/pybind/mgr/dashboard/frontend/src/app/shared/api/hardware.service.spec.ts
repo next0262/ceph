@@ -51,7 +51,7 @@ describe('HardwareService', () => {
   });
 
   describe('getCompression', () => {
-    it('should request the compression endpoint with the versioned Accept header', () => {
+    it('should request the compression endpoint with the default API version', () => {
       const service = createService();
       let result: CompressionStats | undefined;
 
@@ -59,9 +59,21 @@ describe('HardwareService', () => {
 
       const req = httpTesting.expectOne('api/hardware/compression');
       expect(req.request.method).toBe('GET');
-      expect(req.request.headers.get('Accept')).toBe('application/vnd.ceph.api.v0.1+json');
+      expect(req.request.headers.get('Accept')).toBeNull();
       req.flush(COMPRESSION_STATS);
       expect(result).toEqual(COMPRESSION_STATS);
+    });
+  });
+
+  describe('getHost', () => {
+    it('should request the hardware report of the host', () => {
+      const service = createService();
+
+      service.getHost('node/1').subscribe();
+
+      const req = httpTesting.expectOne('api/hardware/hosts/node%2F1');
+      expect(req.request.method).toBe('GET');
+      req.flush({});
     });
   });
 
